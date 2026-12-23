@@ -71,6 +71,7 @@ iso_to_epoch() {  # "2026-11-17T13:00:00.123456+00:00" -> epoch
 }
 fmt_clock() { date -r "$1" "+%-I:%M %p"; }
 fmt_week()  { date -r "$1" "+%a %-I:%M %p"; }
+fmt_stamp() { date -r "$1" "+%a %-d %b, %-I:%M %p"; }
 fmt_left() {  # seconds -> "2h 14m"
   local s=$1
   [ "$s" -le 0 ] && { echo "now"; return; }
@@ -140,10 +141,23 @@ make_icon() {  # $1=session% $2=weekly% $3=reset time ("1:30 pm" or "-") -> base
 common_footer() {
   echo "Open Usage page | href=$USAGE_URL"
   echo "Refresh now | refresh=true"
-  echo "Refresh Claude Code login | bash=\"$0\" param1=--refresh terminal=false refresh=true"
+  if [ -n "$LOGIN_DEAD" ]; then
+    echo "Sign in to Claude Code… | bash=\"$0\" param1=--login terminal=true"
+  else
+    echo "Refresh Claude Code login | bash=\"$0\" param1=--refresh terminal=false refresh=true"
+  fi
 }
 
-show_relogin() {
+show_signin() {  # Claude Code login is dead; only a full sign-in brings it back
+  echo "◔ re-login"
+  echo "---"
+  echo "$LOGIN_DEAD | color=red"
+  echo "Choose \"Sign in to Claude Code…\" below and use your Claude subscription account"
+  echo "---"
+  common_footer
+}
+
+show_relogin() {  # claude.ai cookie missing or rejected
   echo "◔ re-login"
   echo "---"
   echo "$1 | color=red"
@@ -196,8 +210,12 @@ render() {  # $1 = stale flag (0/1); reads LAST_FILE
   else
     echo "Weekly: ${wpi}%"
   fi
-  local stale=""; [ "$1" = 1 ] && stale=" (stale)"
-  echo "Last updated: $(fmt_clock "$ft")${stale}"
+  if [ "$1" = 1 ]; then
+    echo "Last updated: $(fmt_stamp "$ft") (stale) | color=orange"
+    [ -n "$RENEW_NOTE" ] && echo "$RENEW_NOTE"
+  else
+    echo "Last updated: $(fmt_clock "$ft")"
+  fi
   echo "---"
   common_footer
 }
@@ -205,16 +223,31 @@ render() {  # $1 = stale flag (0/1); reads LAST_FILE
 # ---------- Claude Code login refresh ----------
 # Runs a tiny headless Claude Code call; Claude Code refreshes its own OAuth token as a side effect.
 # (Costs a trivial amount of usage; the plugin never touches the refresh token itself.)
-refresh_login() {
-  local bin=""
+find_claude() {
+  local p
   for p in "$HOME/.local/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude; do
-    [ -x "$p" ] && { bin="$p"; break; }
+    [ -x "$p" ] && { echo "$p"; return 0; }
   done
-  [ -z "$bin" ] && return 1
+  return 1
+}
+refresh_login() {
+  local bin
+  bin=$(find_claude) || return 1
   # 1-minute watchdog, run from the cache dir so no project context is loaded
   (cd "$CACHE_DIR" && /usr/bin/perl -e 'alarm 60; exec @ARGV' "$bin" -p "ok" --model haiku >/dev/null 2>&1)
 }
-if [ "$1" = "--refresh" ]; then refresh_login; exit 0; fi
+full_login() {  # runs in a Terminal window; the user signs in through the browser
+  local bin
+  bin=$(find_claude) || { echo "Claude Code is not installed. See https://claude.com/claude-code"; return 1; }
+  "$bin" auth login || return 1
+  # SwiftBar crashes when a swiftbar:// link launches it, so only send the link to a running copy
+  if pgrep -x SwiftBar >/dev/null; then open -g "swiftbar://refreshplugin?name=claude-usage"
+  else open -g -a SwiftBar; fi   # launching it refreshes every plugin
+}
+case "$1" in
+  --refresh) refresh_login; exit 0 ;;
+  --login)   full_login; exit ;;
+esac
 
 # ---------- main ----------
 fail_stale() {  # network/Cloudflare problem: use cache if we have it
@@ -238,7 +271,7 @@ save_and_render() {  # $1 = json body
 }
 
 # --- Source 1: Claude Code OAuth login (api.anthropic.com, no Cloudflare challenge) ---
-read_creds() {  # sets CREDS_FOUND, TOKEN, EXP
+read_creds() {  # sets CREDS_FOUND, TOKEN, EXP (Claude Code blanks TOKEN when a login can't be renewed)
   local c
   c=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null)
   CREDS_FOUND=""; TOKEN=""; EXP=0
@@ -254,10 +287,12 @@ read_creds() {  # sets CREDS_FOUND, TOKEN, EXP
 }
 token_valid() { [ -n "$TOKEN" ] && [ "${EXP:-0}" -gt $(( ($(date +%s) + 60) * 1000 )) ]; }
 
-OAUTH_NOTE=""
+LOGIN_DEAD=""   # reason, when only a full sign-in can fix the Claude Code login
+RENEW_NOTE=""   # reason, when renewal failed but is worth retrying (e.g. offline)
 read_creds
-if [ -n "$CREDS_FOUND" ] && ! token_valid; then
-  refresh_login && read_creds   # Claude Code renews its own token when it runs
+# A blank login has nothing left to renew, so only an expired one is worth a renewal call.
+if [ -n "$TOKEN" ] && ! token_valid; then
+  refresh_login; read_creds   # Claude Code renews its own token when it runs
 fi
 if [ -n "$CREDS_FOUND" ]; then
   if token_valid; then
@@ -268,28 +303,32 @@ if [ -n "$CREDS_FOUND" ]; then
     HTTP_CODE="${out##*$'\n'}"; BODY="${out%$'\n'*}"; TOKEN=""
     case "$HTTP_CODE" in
       200) save_and_render "$BODY" ;;
-      401|403) OAUTH_NOTE="Claude Code login was rejected (HTTP $HTTP_CODE)" ;;
-      *) OAUTH_NET_FAIL=1 ;;
+      401|403) LOGIN_DEAD="Claude Code login was rejected (HTTP $HTTP_CODE)" ;;
     esac
+  elif [ -z "$TOKEN" ]; then
+    LOGIN_DEAD="Claude Code is logged out"
   else
-    OAUTH_NOTE="Claude Code token expired and auto-refresh failed; run claude once"
+    RENEW_NOTE="Couldn't renew the Claude Code login; will try again"
   fi
 fi
 
 # --- Source 2: claude.ai sessionKey cookie (may be blocked by Cloudflare) ---
+cookie_failed() {  # $1 = auth|blocked, $2 = message; a Claude Code login problem outranks a cookie problem
+  if [ -n "$LOGIN_DEAD" ]; then show_signin
+  elif [ "$1" = auth ] && [ -z "$CREDS_FOUND" ]; then show_relogin "$2"
+  else fail_stale; fi
+  exit 0
+}
 KEY=$(security find-generic-password -s "$SERVICE" -a sessionKey -w 2>/dev/null)
-if [ -z "$KEY" ]; then
-  [ -n "${OAUTH_NET_FAIL:-}" ] && fail_stale
-  show_relogin "${OAUTH_NOTE:-No Claude Code login or sessionKey found}"; exit 0
-fi
+[ -z "$KEY" ] && cookie_failed auth "No Claude Code login or sessionKey found"
 
 ORG=""; [ -s "$ORG_FILE" ] && ORG=$(cat "$ORG_FILE")
 
 if [ -z "$ORG" ]; then
   http_get "https://claude.ai/api/organizations"
   case "$(classify)" in
-    auth) show_relogin "claude.ai rejected the session key (HTTP $HTTP_CODE)"; exit 0 ;;
-    blocked) fail_stale ;;
+    auth) cookie_failed auth "claude.ai rejected the session key (HTTP $HTTP_CODE)" ;;
+    blocked) cookie_failed blocked ;;
   esac
   ORG=$(json_org "$BODY")
   if [ -z "$ORG" ]; then show_unexpected; exit 0; fi
@@ -300,7 +339,7 @@ http_get "https://claude.ai/api/organizations/$ORG/usage"
 case "$(classify)" in
   auth)
     rm -f "$ORG_FILE"
-    show_relogin "claude.ai rejected the session key (HTTP $HTTP_CODE)"; exit 0 ;;
-  blocked) fail_stale ;;
+    cookie_failed auth "claude.ai rejected the session key (HTTP $HTTP_CODE)" ;;
+  blocked) cookie_failed blocked ;;
 esac
 save_and_render "$BODY"

@@ -33,8 +33,8 @@ Manual install: copy `claude-usage.5m.sh` into your SwiftBar plugins folder and 
 
 1. Reads your Claude Code OAuth token from the macOS Keychain (item `Claude Code-credentials`, read-only; the token is never printed or logged).
 2. Calls `https://api.anthropic.com/api/oauth/usage` and shows `five_hour` and `seven_day`.
-3. If the token has expired, it runs a tiny headless `claude -p` call, which makes Claude Code refresh its own login (uses a trivial amount of usage). There is also a "Refresh Claude Code login" dropdown item.
-4. Network failure: last good values are kept (`~/Library/Caches/claude-usage/`) and marked `(stale)`.
+3. If the token has expired, it runs a tiny headless `claude -p` call, which makes Claude Code refresh its own login (uses a trivial amount of usage). There is also a "Refresh Claude Code login" dropdown item. If the login is fully logged out, it stops trying, shows `◔ re-login`, and that item becomes "Sign in to Claude Code…", which opens the real sign-in in Terminal.
+4. Network failure: last good values are kept (`~/Library/Caches/claude-usage/`) and marked `(stale)` with the date they were fetched.
 
 Everything stays on your Mac; the only requests go to Anthropic.
 
@@ -44,7 +44,7 @@ If you don't use Claude Code, `./setup.sh` stores a claude.ai `sessionKey` cooki
 
 ## Troubleshooting
 
-- `◔ re-login`: log in again with `claude` → `/login`.
+- `◔ re-login`: choose "Sign in to Claude Code…" in the dropdown, or run `claude auth login`.
 - `◔ ?`: unexpected response; the raw response is shown in the dropdown.
 - Text is hard to read: the icon colors follow macOS light/dark appearance, not your wallpaper.
 
